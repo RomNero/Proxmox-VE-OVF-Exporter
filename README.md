@@ -102,8 +102,6 @@ The source VM is not modified or locked by the tool. Keep it stopped and prevent
 
 ## Author & Credits
 
-**RomNero** · IT, Linux & Virtualization
+**RomNero**
 
 [YouTube – RomNero](https://www.youtube.com/@RomNero)
-
-Inspired by the original [Proxmox-OVA-Export](https://github.com/FikesMedia/Proxmox-OVA-Export) Bash script by FikesMedia.

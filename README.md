@@ -1,6 +1,7 @@
+[README.md](https://github.com/user-attachments/files/36183628/README.md)
 # Proxmox VE OVF Exporter
 
-![Version](https://img.shields.io/badge/version-1.0.1-blue)
+![Version](https://img.shields.io/badge/version-1.0.3-blue)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
 ![Proxmox](https://img.shields.io/badge/Proxmox-VE-E57000?logo=proxmox&logoColor=white)
 
@@ -12,6 +13,7 @@ A lightweight Python tool to export Proxmox VE virtual machines and their attach
 - OVF and OVA export with multiple virtual disks
 - RAW, QCOW2 and VMDK to stream-optimized VMDK conversion
 - Automatic storage, disk format and capacity detection
+- Temporary activation of inactive local LVM/LVM-Thin volumes with state restoration
 - CPU, RAM, BIOS/UEFI and boot disk configuration
 - Network mapping and optional MAC address preservation
 - SHA-256 manifest and optional disk content verification
@@ -23,6 +25,7 @@ A lightweight Python tool to export Proxmox VE virtual machines and their attach
 - Proxmox VE host with root access
 - Python 3.9 or newer
 - `qm`, `pvesm` and `qemu-img`
+- `pvesh`, `lvs` and `lvchange` for automatic local LVM/LVM-Thin activation
 - A powered-off x86_64 virtual machine and sufficient free storage
 
 ## Quick Start
@@ -45,8 +48,14 @@ The wizard guides you through VM selection, export settings and confirmation.
 # Export a VM as a single OVA archive
 ./pve-ovf-export.py --vmid 100 --output /mnt/export --format ova --yes
 
-# Preview the export without writing files
+# Preview the export without creating export files or activating LVs
 ./pve-ovf-export.py --vmid 100 --dry-run
+
+# Full dry-run including temporary activation and QEMU metadata inspection
+./pve-ovf-export.py --vmid 100 --dry-run --activate-dry-run
+
+# Export only when the source volumes are already accessible
+./pve-ovf-export.py --vmid 100 --no-activate --yes
 
 # Export and verify the converted disk contents
 ./pve-ovf-export.py --vmid 100 --output /mnt/export --verify --yes
@@ -75,7 +84,9 @@ The wizard guides you through VM selection, export settings and confirmation.
 | `--vmx <VERSION>` | Set the VMware-style OVF hardware family, e.g. `vmx-19`. | `vmx-19` |
 | `--keep-mac` | Include the original MAC addresses in the OVF descriptor. | Off |
 | `--verify` | Compare source and converted disk contents using `qemu-img compare`. | Off |
-| `--dry-run` | Inspect the VM and preview the export plan without writing files. | Off |
+| `--dry-run` | Preview the export without creating export files or activating inactive LVs; inactive disk metadata is provisional. | Off |
+| `--activate-dry-run` | Temporarily activate eligible local LVs for full disk inspection; requires `--dry-run`. | Off |
+| `--no-activate` | Disable automatic activation of inactive LVs. | Off |
 | `--yes` | Skip final export confirmation; requires `--vmid`. | Off |
 | `-h`, `--help` | Display command-line help and exit. | — |
 | `--version` | Display the script version and exit. | — |
@@ -96,12 +107,20 @@ ubuntu-server-100/
 
 OVA mode packages these files into a single `.ova` archive. The default output directory is `/var/lib/vz/export`.
 
+## Storage Activation
+
+For an inaccessible source path on local LVM/LVM-Thin storage, the exporter checks the Proxmox storage configuration, LV ownership and activation state before using `lvchange -ay -K`. It restores the original inactive state after export, cancellation or a handled error (including Ctrl+C), provided the VM is still stopped and the LV is not in use. Previously active LVs are left untouched.
+
+The default dry run does not activate inactive LVs; use `--dry-run --activate-dry-run` for full metadata inspection. Automatic activation is deliberately limited to eligible local LVM/LVM-Thin guest volumes, not shared LVM, SAN-backed storage or other unavailable backends. Thin pool dependencies may remain active. Cleanup failures are reported; an abrupt kill or host crash may require manual recovery.
+
 ## Important Notes
 
-The source VM is not modified or locked by the tool. Keep it stopped and prevent HA or automatic restarts throughout the export. Snapshots, TPM state, EFI variables and passthrough devices are not migrated. Verify boot mode, storage and network drivers on the target platform. Import compatibility depends on the target hypervisor and has not been validated across platforms.
+The source VM configuration is not modified and no Proxmox VM lock is taken. An exporter-only local lock prevents overlapping exports of the same VM by this version. Keep the VM stopped and prevent HA, automatic restarts and concurrent storage changes throughout the export. Snapshots, TPM state, EFI variables and passthrough devices are not migrated. Verify boot mode, storage and network drivers on the target platform. Import compatibility depends on the target hypervisor and has not been validated across platforms.
 
 ## Author & Credits
 
-**RomNero**
+**RomNero** · IT, Linux & Virtualization
 
 [YouTube – RomNero](https://www.youtube.com/@RomNero)
+
+Inspired by the original [Proxmox-OVA-Export](https://github.com/FikesMedia/Proxmox-OVA-Export) Bash script by FikesMedia.

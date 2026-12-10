@@ -8,16 +8,19 @@ Export Proxmox VE virtual machines and their attached disks as portable
 OVF packages or OVA archives for offline migration to other platforms.
 Includes an interactive terminal wizard and a command-line interface.
 Uses only the Python standard library and Proxmox/QEMU commands.
-Does not start, stop, lock, or change the source VM.
+Does not start, stop, or change the source VM configuration.
+Temporarily activates eligible local LVM/LVM-Thin volumes when needed.
 
 Inspired by the original ovaexport Bash script by FikesMedia.
 """
 
 import argparse
 import hashlib
+import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -27,9 +30,10 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.0.3"
 PROJECT = "RomNero"
 YOUTUBE = "https://www.youtube.com/@RomNero"
 DEFAULT_OUTPUT = "/var/lib/vz/export"
@@ -77,6 +81,8 @@ class Disk:
     capacity: int = 0
     filename: str = ""
     filesize: int = 0
+    storage_type: str = ""
+    metadata_pending: bool = False
 
 
 @dataclass
@@ -88,14 +94,69 @@ class Nic:
     disconnected: bool
 
 
-def run(*args, live=False):
-    result = subprocess.run([str(x) for x in args], check=False, text=True,
+def command_result(*args, live=False):
+    command = [str(x) for x in args]
+    result = subprocess.run(command, check=False, text=True, errors="replace",
                             stdout=None if live else subprocess.PIPE,
                             stderr=None if live else subprocess.PIPE)
     if result.returncode:
-        details = (result.stderr or "").strip()
-        raise ExportError(f"{args[0]} failed (exit {result.returncode}): {details}")
-    return (result.stdout or "").strip()
+        details = []
+        if result.stderr:
+            details.append(f"stderr: {result.stderr.strip()}")
+        if result.stdout:
+            details.append(f"stdout: {result.stdout.strip()}")
+        raise ExportError(f"Command failed (exit {result.returncode}): {shlex.join(command)}"
+                          + ("\n" + "\n".join(details) if details else ""))
+    return result
+
+
+def run(*args, live=False):
+    return (command_result(*args, live=live).stdout or "").strip()
+
+
+def image_info(source, fmt=None, context="Disk"):
+    """Read and validate QEMU metadata; never guess on malformed output."""
+    args = ["qemu-img", "info", "--output=json"]
+    if fmt:
+        args += ["-f", fmt]
+    args.append(str(source))
+    for attempt in range(2):
+        try:
+            result = command_result(*args)
+        except ExportError as exc:
+            raise ExportError(f"{context}: {exc}") from exc
+        stdout = (result.stdout or "").strip()
+        stderr = (result.stderr or "").strip()
+        try:
+            info = json.loads(stdout)
+            if not isinstance(info, dict):
+                raise ValueError("Expected a JSON object")
+            if info.get("format") not in ("raw", "qcow2", "vmdk"):
+                raise ValueError(f"Unsupported or missing format: {info.get('format')!r}")
+            capacity = info.get("virtual-size")
+            if type(capacity) is not int or capacity <= 0:
+                raise ValueError(f"Invalid virtual size: {capacity!r}")
+        except ValueError as exc:
+            if attempt == 0 and not stdout:
+                print(f"  WARNING: {context}: qemu-img returned empty stdout; retrying once.",
+                      file=sys.stderr, flush=True)
+                if stderr:
+                    print(f"  stderr: {stderr[:2000]}", file=sys.stderr, flush=True)
+                time.sleep(1)
+                continue
+            raise ExportError(
+                f"{context}: invalid qemu-img metadata ({exc})\n"
+                f"  Command: {shlex.join(args)}\n"
+                f"  Exit code: {result.returncode}\n"
+                f"  stdout: {stdout[:2000] or '<empty>'}\n"
+                f"  stderr: {stderr[:2000] or '<empty>'}\n"
+                "  Export aborted; source disk format/capacity must be verified."
+            ) from exc
+        if stderr:
+            print(f"  WARNING: {context}: {stderr[:2000]}", file=sys.stderr, flush=True)
+        if fmt and info["format"] != fmt:
+            raise ExportError(f"{context}: expected {fmt}, got {info['format']}")
+        return info
 
 
 def prompt(label, default=None, choices=None):
@@ -213,24 +274,209 @@ def order_disks(disks, cfg, boot_disk, interactive):
     return sorted(disks, key=lambda d: (d.key != boot_disk, keys.index(d.key)))
 
 
-def inspect_disk(disk):
-    disk.source = run("pvesm", "path", disk.volume)
-    if not disk.source or "\n" in disk.source:
-        raise ExportError(f"{disk.key}: invalid storage path")
-    if not (disk.source.startswith("/") or disk.source.startswith("rbd:")):
-        raise ExportError(f"{disk.key}: unsupported storage path: {disk.source}")
-    # RBD is a block protocol, not an image format. Explicitly read raw for RBD
-    # and block devices; detect the container for normal image files.
-    args = ["qemu-img", "info", "--output=json"]
-    if disk.source.startswith("rbd:") or Path(disk.source).is_block_device():
-        args += ["-f", "raw"]
-    elif Path(disk.source).suffix in (".raw", ".qcow2", ".vmdk"):
-        args += ["-f", Path(disk.source).suffix[1:]]
-    info = json.loads(run(*args, disk.source))
+def json_command(*args):
+    try:
+        return json.loads(run(*args))
+    except ValueError as exc:
+        raise ExportError(f"Invalid JSON from {shlex.join([str(a) for a in args])}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class LogicalVolume:
+    name: str
+    uuid: str
+    attr: str
+    size: int
+    pool: str
+
+    @property
+    def state(self):
+        return self.attr[4]
+
+    @property
+    def opened(self):
+        return self.attr[5] != "-"
+
+
+def read_lv(name):
+    data = json_command("lvs", "--reportformat", "json", "--units", "b", "--nosuffix",
+                        "-o", "vg_name,lv_name,lv_uuid,lv_attr,lv_size,pool_lv", "--", name)
+    try:
+        rows = [row for report in data["report"] for row in report.get("lv", [])]
+        if len(rows) != 1:
+            raise ValueError("Expected exactly one logical volume")
+        row = rows[0]
+        actual = f"{row['vg_name'].strip()}/{row['lv_name'].strip()}"
+        attr, uuid = row["lv_attr"].strip(), row["lv_uuid"].strip()
+        size = Decimal(str(row["lv_size"]).strip())
+        if actual != name or len(attr) < 10 or not uuid or size <= 0 or size != int(size):
+            raise ValueError("Unexpected LV identity, attributes or size")
+        return LogicalVolume(actual, uuid, attr, int(size), row.get("pool_lv", "").strip())
+    except (KeyError, TypeError, ValueError, AttributeError, InvalidOperation) as exc:
+        raise ExportError(f"Cannot validate LVM metadata for {name}: {exc}") from exc
+
+
+def wait_for_block(path, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not Path(path).is_block_device():
+        if time.monotonic() >= deadline:
+            raise ExportError(f"Block device did not become available: {path}")
+        time.sleep(0.2)
+
+
+class StorageSession:
+    """Track only LVs initially inactive and selected for activation by this run."""
+
+    def __init__(self, vmid, cfg, args):
+        self.vmid, self.cfg, self.args = vmid, cfg, args
+        self.activated = []
+        self.storages = None
+        self.lockfile = None
+
+    def __enter__(self):
+        # Serialise this exporter per VM. This is NOT a Proxmox VM lock.
+        self.lockfile = open(f"/run/lock/romnero-ovf-{self.vmid}.lock", "a")
+        try:
+            fcntl.flock(self.lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            self.lockfile.close()
+            raise ExportError(f"Another exporter may be using VM {self.vmid}: {exc}") from exc
+        return self
+
+    def storage_config(self, storage_id):
+        if self.storages is None:
+            data = json_command("pvesh", "get", "/storage", "--output-format", "json")
+            if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+                raise ExportError("Unexpected Proxmox storage configuration response")
+            self.storages = {x.get("storage"): x for x in data}
+        if storage_id not in self.storages:
+            raise ExportError(f"Storage configuration not found: {storage_id}")
+        return self.storages[storage_id]
+
+    def prepare(self, disk):
+        disk.source = run("pvesm", "path", disk.volume)
+        if not disk.source or "\n" in disk.source:
+            raise ExportError(f"{disk.key}: invalid storage path")
+        if disk.source.startswith("rbd:"):
+            return
+        if not disk.source.startswith("/"):
+            raise ExportError(f"{disk.key}: unsupported storage path: {disk.source}")
+        if Path(disk.source).exists():
+            print(f"  {disk.key}: source already accessible; no activation needed.", flush=True)
+            return
+        storage_id, volume = disk.volume.split(":", 1)
+        storage = self.storage_config(storage_id)
+        kind = storage.get("type", "unknown")
+        disk.storage_type = kind
+        if kind not in ("lvm", "lvmthin"):
+            raise ExportError(f"{disk.key}: source path is not accessible: {disk.source}. "
+                              f"Automatic activation is not supported for {kind}; check storage availability.")
+        if str(storage.get("shared", 0)).lower() not in ("0", "false") or storage.get("base"):
+            raise ExportError(f"{disk.key}: automatic activation of shared/base-backed LVM is not supported.")
+        if str(storage.get("disable", 0)).lower() not in ("0", "false"):
+            raise ExportError(f"{disk.key}: storage {storage_id} is disabled.")
+        vg = storage.get("vgname", "")
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", vg) or not re.fullmatch(
+                rf"vm-{self.vmid}-disk-\d+(?:\.(?:raw|qcow2|vmdk))?", volume):
+            raise ExportError(f"{disk.key}: refusing activation of a non-standard or foreign LV.")
+        name = f"{vg}/{volume}"
+        if disk.source != f"/dev/{name}":
+            raise ExportError(f"{disk.key}: resolved path does not match configured LV: {name}")
+        ensure_stopped(self.vmid, self.cfg)
+        lv = read_lv(name)
+        if kind == "lvmthin" and (lv.attr[0] != "V" or lv.pool != storage.get("thinpool")):
+            raise ExportError(f"{disk.key}: LV does not belong to the configured thin pool.")
+        if kind == "lvm" and (lv.pool or lv.attr[0] not in "-omMrR"):
+            raise ExportError(f"{disk.key}: unsupported LVM volume type; activate manually.")
+        print(f"  {disk.key}: {disk.volume} [{kind}] -> {disk.source}", flush=True)
+        if lv.state == "a":
+            # Never deactivate an LV that was already active.
+            print("    [INFO] LV already active; waiting for its device node.", flush=True)
+            wait_for_block(disk.source)
+            return
+        if lv.state != "-" or lv.opened:
+            raise ExportError(f"{disk.key}: unexpected LV state {lv.attr}; manual review required.")
+        if self.args.dry_run and not self.args.activate_dry_run:
+            disk.capacity = lv.size
+            disk.fmt = "pending"
+            disk.metadata_pending = True
+            action = "manual activation required (--no-activate)" if self.args.no_activate else "would activate for export"
+            print(f"    [PLAN] Inactive LV; {action}. Metadata not inspected.", flush=True)
+            return
+        if self.args.no_activate:
+            raise ExportError(f"{disk.key}: inactive LV; automatic activation disabled (--no-activate).")
+        if not shutil.which("lvchange"):
+            raise ExportError("Required command missing: lvchange")
+        # Record before executing: lvchange may activate the LV and then fail/interruption may occur.
+        ensure_stopped(self.vmid, self.cfg)
+        latest = read_lv(name)
+        if latest.uuid != lv.uuid or latest.state != "-" or latest.opened:
+            raise ExportError(f"{disk.key}: LV changed during preparation; refusing activation.")
+        self.activated.append(lv)
+        print("    [INFO] Temporarily activating inactive LV...", flush=True)
+        run("lvchange", "-ay", "-K", "--", name)
+        wait_for_block(disk.source)
+        current = read_lv(name)
+        if current.uuid != lv.uuid or current.state != "a":
+            raise ExportError(f"{disk.key}: activation could not be verified.")
+        print("    [ OK ] LV activated.", flush=True)
+
+    def __exit__(self, exc_type, exc, tb):
+        failures = []
+        # Finish cleanup on a normal interrupt/termination; do not allow a second
+        # Ctrl+C to interrupt the short recovery steps. SIGKILL cannot be handled.
+        handlers = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            if self.activated:
+                section("Cleanup", "Restore storage activation state")
+            for lv in reversed(self.activated):
+                try:
+                    ensure_stopped(self.vmid, self.cfg)
+                    current = read_lv(lv.name)
+                    if current.uuid != lv.uuid:
+                        raise ExportError("LV identity changed")
+                    if current.state == "-" and not current.opened:
+                        print(f"  [ OK ] {lv.name}: already inactive", flush=True)
+                        continue
+                    if current.state != "a" or current.opened:
+                        raise ExportError(f"LV is in use or not safely deactivatable ({current.attr})")
+                    run("lvchange", "-an", "--", lv.name)
+                    current = read_lv(lv.name)
+                    if current.uuid != lv.uuid or current.state != "-" or current.opened:
+                        raise ExportError("Original inactive state could not be verified")
+                    print(f"  [ OK ] {lv.name}: original inactive state restored", flush=True)
+                except (ExportError, OSError, ValueError) as error:
+                    failures.append(lv.name)
+                    print(f"  WARNING: {lv.name}: cleanup not completed: {error}", file=sys.stderr, flush=True)
+        finally:
+            self.lockfile.close()
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        if failures:
+            message = "Storage cleanup incomplete; check manually: " + ", ".join(failures)
+            if exc_type is None:
+                raise ExportError(message)
+            print("WARNING: " + message, file=sys.stderr)
+        return False
+
+
+def inspect_disk(disk, session):
+    session.prepare(disk)
+    if disk.metadata_pending:
+        return
+    # PVE image suffixes identify QCOW2/VMDK even on block devices.
+    suffix = Path(disk.source).suffix.lower()
+    fmt = None
+    if disk.source.startswith("rbd:"):
+        fmt = "raw"
+    elif suffix in (".raw", ".qcow2", ".vmdk"):
+        fmt = suffix[1:]
+    elif Path(disk.source).is_block_device():
+        fmt = "raw"
+    print(f"  Inspecting {disk.key}: {disk.volume} -> {disk.source}", flush=True)
+    info = image_info(disk.source, fmt, context=f"{disk.key} ({disk.volume})")
     disk.fmt = info["format"]
-    disk.capacity = int(info["virtual-size"])
-    if disk.fmt not in ("raw", "qcow2", "vmdk") or disk.capacity <= 0:
-        raise ExportError(f"{disk.key}: unsupported format or size ({disk.fmt})")
+    disk.capacity = info["virtual-size"]
     if info.get("encrypted") or info.get("format-specific", {}).get("data", {}).get("encrypt"):
         raise ExportError(f"{disk.key}: encrypted image requires manual migration")
 
@@ -357,7 +603,7 @@ def export(args, cfg, name, disks, nics, output, controller):
     output.parent.mkdir(parents=True, exist_ok=True)
     if exists(output):
         raise ExportError(f"Output already exists: {output}")
-    # Temporary directory is on the destination filesystem, never in /tmp.
+    # Temporary directory is on the destination filesystem (including /tmp if selected).
     with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=output.parent) as temp:
         staging = Path(temp)
         package = staging / "package"
@@ -371,7 +617,7 @@ def export(args, cfg, name, disks, nics, output, controller):
             run("qemu-img", "convert", "-p", "-f", d.fmt, "-O", "vmdk", "-o",
                 "subformat=streamOptimized", d.source, target, live=True)
             ensure_stopped(args.vmid, cfg)
-            info = json.loads(run("qemu-img", "info", "--output=json", "-f", "vmdk", target))
+            info = image_info(target, "vmdk", context=f"Converted disk {d.key}")
             if info.get("virtual-size") != d.capacity or info.get("format") != "vmdk":
                 raise ExportError(f"Converted disk has unexpected format/capacity: {d.key}")
             if args.verify:
@@ -403,11 +649,11 @@ def export(args, cfg, name, disks, nics, output, controller):
         if exists(output):
             raise ExportError(f"Output already exists: {output}")
         final.rename(output)
-    section("OK", "Export completed")
+    section("OK", "Export files created")
     for path in sorted(output.iterdir()):
         print(f"  {path.name:<50} {gib(path.stat().st_size)}")
     print(f"\nLocation: {output}\nDuration: {(time.monotonic() - start) / 60:.1f} minutes")
-    print("Source VM was not modified. Keep it stopped until cutover is verified.")
+    print("Source VM configuration was not modified. Keep it stopped until cutover is verified.")
 
 
 def main():
@@ -421,7 +667,11 @@ def main():
     parser.add_argument("--vmx", default="vmx-19", help="VMware-style OVF hardware family")
     parser.add_argument("--keep-mac", action="store_true", help="Include original MAC addresses in descriptor")
     parser.add_argument("--verify", action="store_true", help="Compare original and converted disk contents (slower)")
-    parser.add_argument("--dry-run", action="store_true", help="Inspect VM and plan; do not write export files")
+    parser.add_argument("--dry-run", action="store_true", help="Plan only; no export files or LV activation by default")
+    activation = parser.add_mutually_exclusive_group()
+    activation.add_argument("--activate-dry-run", action="store_true",
+                            help="With --dry-run, temporarily activate eligible local LVs to inspect actual disk metadata")
+    activation.add_argument("--no-activate", action="store_true", help="Never automatically activate inactive LVs")
     parser.add_argument("--yes", action="store_true", help="Skip final confirmation; requires explicit VMID")
     parser.add_argument("--version", action="version", version=f"Proxmox VE VM Exporter {VERSION} | {PROJECT}")
     args = parser.parse_args()
@@ -429,6 +679,8 @@ def main():
         parser.error("--vmx must be in vmx-N format")
     if args.vmid is not None and args.vmid <= 0:
         parser.error("VMID must be positive")
+    if args.activate_dry_run and not args.dry_run:
+        parser.error("--activate-dry-run requires --dry-run")
     if args.yes and args.vmid is None:
         parser.error("--yes requires --vmid")
     if not sys.stdin.isatty() and (args.vmid is None or not (args.yes or args.dry_run)):
@@ -476,8 +728,19 @@ def main():
     output = (args.output or Path(DEFAULT_OUTPUT)).expanduser().resolve() / name
     if exists(output):
         raise ExportError(f"Output already exists: {output}")
+    print("\nChecking source disks...", flush=True)
+    print("Keep the VM stopped; disable HA and prevent concurrent storage/VM changes.", flush=True)
+    if args.activate_dry_run:
+        print("Dry run: temporary LV activation explicitly enabled; original LV state will be restored.", flush=True)
+    with StorageSession(args.vmid, cfg, args) as session:
+        completed = review_and_export(args, cfg, name, disks, nics, warnings, output, controller, session)
+    if completed:
+        print("\n[SUCCESS] Export completed; temporary volume cleanup finished.", flush=True)
+
+
+def review_and_export(args, cfg, name, disks, nics, warnings, output, controller, session):
     for d in disks:
-        inspect_disk(d)
+        inspect_disk(d, session)
     ensure_stopped(args.vmid, cfg)
     section(3, "Review export plan")
     cores, sockets = int(cfg.get("cores", 1)), int(cfg.get("sockets", 1))
@@ -501,7 +764,10 @@ def main():
         ancestor = ancestor.parent
     free = shutil.disk_usage(ancestor).free
     total = sum(d.capacity for d in disks)
-    print(f"\n  Virtual disk capacity : {gib(total)}\n  Available space       : {gib(free)}")
+    capacity_label = "Capacity estimate (LV size)" if any(d.metadata_pending for d in disks) else "Virtual disk capacity"
+    print(f"\n  {capacity_label}: {gib(total)}\n  Available space       : {gib(free)}")
+    if any(d.metadata_pending for d in disks):
+        warnings.append("Inactive LV metadata is not inspected; size is provisional. Use --dry-run --activate-dry-run for a full check.")
     if free < total * (2 if args.format == "ova" else 1):
         warnings.append("Free space below virtual capacity estimate; compressed size is unknown. Export may fail.")
     if free < 16 * 1024 * 1024:
@@ -515,12 +781,13 @@ def main():
     for warning in warnings:
         print(f"    ! {warning}")
     if args.dry_run:
-        print("\nDry run complete; no files written.")
+        print("\nDry run complete; no export files written.")
         return
     if not args.yes and not confirm("Start export"):
-        print("Export cancelled; no files written.")
+        print("Export cancelled; no export files written.")
         return
     export(args, cfg, name, disks, nics, output, controller)
+    return True
 
 
 if __name__ == "__main__":
